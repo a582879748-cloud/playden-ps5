@@ -1,0 +1,842 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Make Playden ask Steam for *this network's* content servers, and follow the hop they answer with.
+
+Four separate faults keep a download from finishing on a console in China, and this script fixes all four.
+
+1. The cell is thrown away. At logon Steam's CM answers with a cell id: the region whose caches are near
+   this console. Playden decodes that answer (src/steam/backend/cm_messages.cpp:144), keeps it in
+   `logon_->cell_id` -- and then drops it. Nothing ever writes it to the stored session, so every
+   content-server request is made for cell 0, which is "Steam, guess from the address this request comes
+   from", and every install, update and speed test gets the same generic list: the overseas caches, which
+   are throttled or blocked in China. The fix makes the logon remember the cell (process-wide, because a
+   cell belongs to the network rather than to an account) and uses it everywhere a cell is sent: the CM
+   directory, the CDN directory during installs and updates, and the Settings page.
+
+2. The hop those caches answer with is refused. Without a cell, the list is empty in China; with the
+   right cell, the near caches are listed but they do not serve depot bytes themselves. They answer 302
+   with the signed URL of the cache that does -- the official client logs "CChunkRequestRedirectHandler --
+   allowing redirects to 'http://yif.gdtstream.com/depot/...'" -- and Playden sets CURLOPT_FOLLOWLOCATION
+   to 0 (src/steam/backend/http_client.cpp), so every manifest and chunk request is a hard failure at
+   zero bytes (install.log: "manifest unavailable http=302").
+
+   The fix takes that hop itself, as a new request, instead of letting libcurl do it. The console resolves
+   every request host through sceNetResolverStartNtoa and hands the result to libcurl as CURLOPT_RESOLVE
+   (src/steam/backend/native_network.cpp); a host libcurl discovers on its own never goes through that
+   resolver, and with CURLOPT_NOSIGNAL the blocking lookup it falls back to is not bounded by the request
+   timeout -- which is how an earlier build sat in the manifest phase until the app had to be killed. One
+   hop re-issued as an ordinary request keeps the console's resolver, the 120 s manifest budget, the 15 s
+   plain-HTTP connect budget and the failure text ("http=302 host=... addr=...") on every attempt. Hops are
+   capped at 3, only http/https targets are taken, only for requests that already opted into plain HTTP,
+   and only for hosts that could have come from Steam's directory. The HTTPS path stays redirect-free.
+
+3. The caches refuse requests that carry no token. The near caches Steam lists in China answer 403 to a
+   manifest or chunk request that does not carry the token Steam issues for that depot on that host
+   (install.log: "manifest unavailable http=403 host=gstore.val.smogfly.com addr=39.135.70.93"). The
+   official client and DepotDownloader fetch the token with ContentServerDirectory.GetCDNAuthToken and
+   send it in the query string; Playden never asked for one. The fix asks, once per depot and host,
+   through the CM session an install already holds, and repeats a refused request with the token --
+   first as the whole query ("?<token>"), which is the form SteamKit sends, then as "?t=<token>". A token
+   Steam hands out is kept for the rest of the run, and the child CdnClients the download workers
+   create are given the same source, so chunks are retried too.
+
+4. The region may list caches that cannot serve at all. When every server a cell offers is plain HTTP and
+   the install then fails at zero bytes, the installer asks again for cell 0 and appends the worldwide
+   caches after the local ones: the local order still comes first and the fastest-server race still picks
+   who serves, so a blocked region downloads (slowly) instead of stopping.
+
+Run it from the repository root (or pass --repo):
+
+    python3 cdn-cell-fix.py                     # the fix: 25 edits over 9 files (26 replacements)
+    python3 cdn-cell-fix.py --allow-plain-http  # + keep plain-HTTP caches listed: 2 more edits
+    python3 cdn-cell-fix.py --revert            # undo the fix
+
+--revert undoes the edits newest first, because some of them sit inside the text of others.
+
+Every edit is exact text and has to apply exactly once (twice for one duplicated block). If the sources
+have moved on, the script stops, names the file and the edit, and leaves every file untouched -- it
+writes nothing until all edits are known to apply.
+"""
+
+import argparse
+import pathlib
+import sys
+
+FIX = "fix"
+FIX_PLAIN = "fix+plain"
+
+# (level, path, marker that only the patched sources carry, expected occurrences, old, new)
+EDITS = [
+    # --- the cell the logon named, kept for the whole process ------------------------------------
+    (
+        FIX,
+        "src/steam/backend/cm_client.h",
+        "std::uint32_t KnownCellId();",
+        1,
+        "bool CmBackoffActive();\nvoid ResetCmBackoff();\n",
+        "bool CmBackoffActive();\nvoid ResetCmBackoff();\n"
+        "\n"
+        "// The content-network cell (the Steam region whose caches are near this console's network) that\n"
+        "// the last successful logon named, or 0 before one. Process-wide, because a cell belongs to the\n"
+        "// network and not to an account, and because the CM directory, the CDN directory and the Settings\n"
+        "// page all have to ask about the same region. Steam's own clients keep it across runs; here each\n"
+        "// run learns it again at its first logon.\n"
+        "std::uint32_t KnownCellId();\n"
+        "void RememberCellId(std::uint32_t cell_id);\n",
+    ),
+    (
+        FIX,
+        "src/steam/backend/cm_client.cpp",
+        "g_known_cell_id",
+        1,
+        "// Process-wide backoff after Steam refuses a logon for a reason that isn't the credentials.\n"
+        "std::mutex g_backoff_mutex;\n",
+        "// Process-wide backoff after Steam refuses a logon for a reason that isn't the credentials.\n"
+        "std::mutex g_backoff_mutex;\n"
+        "// See KnownCellId: the cell the last logon named, so everything that asks Steam where the near\n"
+        "// caches are can ask about the right region.\n"
+        "std::atomic<std::uint32_t> g_known_cell_id{0};\n",
+    ),
+    (
+        FIX,
+        "src/steam/backend/cm_client.cpp",
+        "void RememberCellId(std::uint32_t cell_id) {",
+        1,
+        "const char* CmErrorName(CmError error) {\n",
+        "std::uint32_t KnownCellId() { return g_known_cell_id.load(std::memory_order_relaxed); }\n"
+        "\n"
+        "void RememberCellId(std::uint32_t cell_id) {\n"
+        "  if (cell_id != 0) g_known_cell_id.store(cell_id, std::memory_order_relaxed);\n"
+        "}\n"
+        "\n"
+        "const char* CmErrorName(CmError error) {\n",
+    ),
+    (
+        FIX,
+        "src/steam/backend/cm_client.cpp",
+        "RememberCellId(logon_->cell_id);",
+        1,
+        "    if (logon_->eresult != cm::kEResultOk)\n"
+        "      return cm::CredentialRefusal(logon_->eresult) ? CmError::kRejected : CmError::kNetwork;\n"
+        "    heartbeat_seconds_ = logon_->heartbeat_seconds;\n",
+        "    if (logon_->eresult != cm::kEResultOk)\n"
+        "      return cm::CredentialRefusal(logon_->eresult) ? CmError::kRejected : CmError::kNetwork;\n"
+        "    // The region Steam put this console in decides which content servers it is offered later.\n"
+        "    RememberCellId(logon_->cell_id);\n"
+        "    heartbeat_seconds_ = logon_->heartbeat_seconds;\n",
+    ),
+    # --- the cell goes out with the CM directory request -----------------------------------------
+    (
+        FIX,
+        "src/steam/backend/cm_client.cpp",
+        "&cellid=",
+        1,
+        '  request.url =\n'
+        '      "https://api.steampowered.com/ISteamDirectory/GetCMListForConnect/v1/"\n'
+        '      "?cmtype=websockets&maxcount=16&format=json";\n',
+        "  // cellid asks for a CM near this network, the way Steam's clients do; with nothing known yet, 0\n"
+        "  // lets the directory answer for the address the request comes from.\n"
+        '  request.url =\n'
+        '      "https://api.steampowered.com/ISteamDirectory/GetCMListForConnect/v1/"\n'
+        '      "?cmtype=websockets&maxcount=16&format=json&cellid=" +\n'
+        "      std::to_string(stored.cell_id.value_or(KnownCellId()));\n",
+    ),
+    # --- installs and updates: the CDN directory, and a log line saying which cell was used ------
+    (
+        FIX,
+        "src/steam/backend/depot_installer.cpp",
+        "servers-cell=",
+        2,
+        "  const auto listed = hooks_.servers(session.cell_id.value_or(0), cancel, &servers);\n",
+        "  // A cell belongs to the network, not the account, so it is never in the stored session: fall back\n"
+        "  // to what this run's logon learned, or Steam answers for cell 0 and the near caches stay unseen.\n"
+        "  const auto cell_id = session.cell_id.value_or(KnownCellId());\n"
+        '  if (hooks_.trace) hooks_.trace(("servers-cell=" + std::to_string(cell_id)).c_str());\n'
+        "  const auto listed = hooks_.servers(cell_id, cancel, &servers);\n",
+    ),
+    # --- the Settings page lists and tests the same cell's servers -------------------------------
+    (
+        FIX,
+        "src/steam/backend/download_server_source.cpp",
+        "cdn_.Servers(KnownCellId()",
+        1,
+        "  if (cdn_.Servers(0, cancel, &listed) != CdnError::kNone || cancel) return false;\n",
+        "  if (cdn_.Servers(KnownCellId(), cancel, &listed) != CdnError::kNone || cancel) return false;\n",
+    ),
+    # --- one hop to the cache that really serves the bytes: helpers --------------------
+    (
+        FIX,
+        "src/steam/backend/cdn_client.cpp",
+        "kMaxCdnRedirectHops",
+        1,
+        "std::string Scheme(const ContentServer& server) { return server.https ? \"https://\" : \"http://\"; }\n"
+        "\n"
+        "}  // namespace\n",
+        "std::string Scheme(const ContentServer& server) { return server.https ? \"https://\" : \"http://\"; }\n"
+        "\n"
+        "// How many hops a plain-HTTP cache may hand a request to before the request fails where it is.\n"
+        "constexpr std::uint32_t kMaxCdnRedirectHops = 3;\n"
+        "// Bounds connecting for a plain-HTTP request: a directory entry can name a host that accepts the connection\n"
+        "// and then never answers, and the whole budget of a manifest is not the place to find that out.\n"
+        "constexpr std::uint32_t kPlainConnectTimeoutMs = 15'000;\n"
+        "\n"
+        "// The host part of an absolute URL, for a log line (empty when the text is not one).\n"
+        "std::string HostOfUrl(const std::string& url) {\n"
+        "  const auto scheme = url.find(\"://\");\n"
+        "  if (scheme == std::string::npos) return {};\n"
+        "  const auto begin = scheme + 3;\n"
+        "  const auto end = url.find_first_of(\"/?#\", begin);\n"
+        "  std::string host = url.substr(begin, end == std::string::npos ? std::string::npos : end - begin);\n"
+        "  const auto colon = host.rfind(':');\n"
+        "  if (colon != std::string::npos) host.erase(colon);\n"
+        "  return host;\n"
+        "}\n"
+        "\n"
+        "bool HeaderNamed(const std::string& name, const char* wanted) {\n"
+        "  std::string lower = name;\n"
+        "  for (auto& c : lower)\n"
+        "    if (c >= 'A' && c <= 'Z') c += 'a' - 'A';\n"
+        "  return lower == wanted;\n"
+        "}\n"
+        "\n"
+        "bool TrimSpace(std::string& text) {\n"
+        "  const auto begin = text.find_first_not_of(\" \\t\\r\\n\");\n"
+        "  if (begin == std::string::npos) {\n"
+        "    text.clear();\n"
+        "    return false;\n"
+        "  }\n"
+        "  text = text.substr(begin, text.find_last_not_of(\" \\t\\r\\n\") - begin + 1);\n"
+        "  return true;\n"
+        "}\n"
+        "\n"
+        "// Where a cache that answered 302 points, when this client may fetch it: an absolute http:// or https:// URL\n"
+        "// whose host is a name the directory itself could have listed. A request that did not opt into plain HTTP\n"
+        "// never follows a hop to plain HTTP, and a hop to anywhere else is not one this client takes.\n"
+        "std::string RedirectTarget(const HttpResponse& response, bool plain_http) {\n"
+        "  if (response.error != HttpError::kNone) return {};\n"
+        "  if (response.status_code != 301 && response.status_code != 302 && response.status_code != 303 &&\n"
+        "      response.status_code != 307 && response.status_code != 308)\n"
+        "    return {};\n"
+        "  for (const auto& [name, value] : response.headers) {\n"
+        "    if (!HeaderNamed(name, \"location\")) continue;\n"
+        "    std::string location = value;\n"
+        "    if (!TrimSpace(location) || location.size() > 2048) return {};\n"
+        "    const bool https = location.compare(0, 8, \"https://\") == 0;\n"
+        "    const bool plain = !https && location.compare(0, 7, \"http://\") == 0;\n"
+        "    if (!https && !plain) return {};\n"
+        "    if (plain && !plain_http) return {};\n"
+        "    if (!ValidCdnHost(HostOfUrl(location))) return {};\n"
+        "    return location;\n"
+        "  }\n"
+        "  return {};\n"
+        "}\n"
+        "\n"
+        "}  // namespace\n",
+    ),
+    # --- every request the hop makes is resolved by the console, and bounded -----------
+    (
+        FIX,
+        "src/steam/backend/cdn_client.cpp",
+        "if (plain_http) request.connect_timeout_ms = kPlainConnectTimeoutMs;",
+        1,
+        "CdnError CdnClient::Get(const std::string& url, std::size_t max_bytes, std::uint32_t timeout_ms,\n"
+        "                        const std::atomic<bool>& cancel, std::vector<std::uint8_t>* out, bool plain_http,\n"
+        "                        bool depot_manifest) {\n"
+        "  HttpRequest request;\n"
+        "  request.url = url;\n"
+        "  request.allow_plain_http = plain_http;\n"
+        "  request.depot_manifest = depot_manifest;\n"
+        "  request.headers = {{\"User-Agent\", \"Valve/Steam HTTP Client 1.0\"}};\n"
+        "  request.timeout_ms = timeout_ms;\n"
+        "  request.max_response_bytes = max_bytes;\n"
+        "  HttpResponse response;\n"
+        "  if (perform_) {\n"
+        "    response = perform_(request, cancel);\n"
+        "  } else {\n"
+        "    if (ca_bundle_.empty()) return CdnError::kProtocol;\n"
+        "    if (!http_) http_ = std::make_unique<HttpClient>(ca_bundle_);\n"
+        "    response = http_->Perform(request, cancel);\n"
+        "  }\n"
+        "  const auto error = FromHttp(response);\n"
+        "  ++stats_.requests;\n"
+        "  if (error != CdnError::kNone) ++stats_.failures;\n"
+        "  stats_.resolve_ms += response.timing.resolve_ms;\n"
+        "  stats_.connect_ms += response.timing.connect_ms;\n"
+        "  stats_.tls_ms += response.timing.tls_ms;\n"
+        "  stats_.first_byte_ms += response.timing.first_byte_ms;\n"
+        "  stats_.total_ms += response.timing.total_ms;\n"
+        "  stats_.new_connections += response.timing.new_connections;\n"
+        "  stats_.bytes += std::max<std::uint64_t>(response.timing.body_bytes, response.body.size());\n"
+        "  if (error == CdnError::kNone) {\n"
+        "    *out = std::move(response.body);\n"
+        "  } else {\n"
+        "    last_failure_ = response.ok() ? \"http=\" + std::to_string(response.status_code)\n"
+        "                                  : std::string(\"transport=\") + HttpFailureName(response);\n"
+        "  }\n"
+        "  return error;\n"
+        "}\n",
+        "CdnError CdnClient::Get(const std::string& url, std::size_t max_bytes, std::uint32_t timeout_ms,\n"
+        "                        const std::atomic<bool>& cancel, std::vector<std::uint8_t>* out, bool plain_http,\n"
+        "                        bool depot_manifest) {\n"
+        "  // A region that is offered plain-HTTP caches only (China) does not serve depot bytes itself: the cache\n"
+        "  // answers 302 with the signed URL of the one that does, and the official client follows that hop (its\n"
+        "  // content log names it \"CChunkRequestRedirectHandler\"). This client follows it as requests of its own,\n"
+        "  // because the console resolves each request host before the transport runs: a hop the transport followed\n"
+        "  // would be resolved by the transport instead. An HTTPS request is never redirected at all.\n"
+        "  std::string target = url;\n"
+        "  for (std::uint32_t hop = 0;; ++hop) {\n"
+        "    HttpRequest request;\n"
+        "    request.url = target;\n"
+        "    request.allow_plain_http = plain_http;\n"
+        "    request.depot_manifest = depot_manifest;\n"
+        "    request.headers = {{\"User-Agent\", \"Valve/Steam HTTP Client 1.0\"}};\n"
+        "    request.timeout_ms = timeout_ms;\n"
+        "    request.max_response_bytes = max_bytes;\n"
+        "    // Connecting is bounded on the plain path, so a cache that only takes connections fails fast instead of\n"
+        "    // holding the manifest phase; the transfer itself keeps the whole budget it was given.\n"
+        "    if (plain_http) request.connect_timeout_ms = kPlainConnectTimeoutMs;\n"
+        "    HttpResponse response;\n"
+        "    if (perform_) {\n"
+        "      response = perform_(request, cancel);\n"
+        "    } else {\n"
+        "      if (ca_bundle_.empty()) return CdnError::kProtocol;\n"
+        "      if (!http_) http_ = std::make_unique<HttpClient>(ca_bundle_);\n"
+        "      response = http_->Perform(request, cancel);\n"
+        "    }\n"
+        "    const auto error = FromHttp(response);\n"
+        "    ++stats_.requests;\n"
+        "    if (error != CdnError::kNone) ++stats_.failures;\n"
+        "    stats_.resolve_ms += response.timing.resolve_ms;\n"
+        "    stats_.connect_ms += response.timing.connect_ms;\n"
+        "    stats_.tls_ms += response.timing.tls_ms;\n"
+        "    stats_.first_byte_ms += response.timing.first_byte_ms;\n"
+        "    stats_.total_ms += response.timing.total_ms;\n"
+        "    stats_.new_connections += response.timing.new_connections;\n"
+        "    stats_.bytes += std::max<std::uint64_t>(response.timing.body_bytes, response.body.size());\n"
+        "    if (error == CdnError::kNone) {\n"
+        "      *out = std::move(response.body);\n"
+        "      return error;\n"
+        "    }\n"
+        "    // The host and the address are in the install log: a cache that answered 403, and the address the console\n"
+        "    // resolved for it, is what tells a blocked or throttled CDN from a stale directory entry.\n"
+        "    last_failure_ = response.ok() ? \"http=\" + std::to_string(response.status_code) + \" host=\" + HostOfUrl(target) +\n"
+        "                                        (response.address.empty() ? \"\" : \" addr=\" + response.address)\n"
+        "                                  : std::string(\"transport=\") + HttpFailureName(response);\n"
+        "    const auto location = RedirectTarget(response, plain_http);\n"
+        "    if (!plain_http || error != CdnError::kProtocol || location.empty() ||\n"
+        "        hop + 1 >= kMaxCdnRedirectHops)\n"
+        "      return error;\n"
+        "    if (cancel.load(std::memory_order_acquire)) return CdnError::kCanceled;\n"
+        "    target = location;\n"
+        "  }\n"
+        "}\n",
+    ),
+    # --- a plain-HTTP region still installs if its caches refuse: worldwide list -------
+    (
+        FIX,
+        "src/steam/backend/depot_installer.cpp",
+        "if (cell != 0 && plain_only && !cancel.load(std::memory_order_acquire)) {",
+        1,
+        "  hooks_.servers = [&cdn, manifest_problem](std::uint32_t cell, const std::atomic<bool>& cancel,\n"
+        "                                            std::vector<ContentServer>* out) {\n"
+        "    manifest_problem->clear();  // a manifest problem from an earlier run must not hide why this list failed\n"
+        "    return cdn.Servers(cell, cancel, out);\n"
+        "  };\n",
+        "  hooks_.servers = [&cdn, manifest_problem](std::uint32_t cell, const std::atomic<bool>& cancel,\n"
+        "                                            std::vector<ContentServer>* out) {\n"
+        "    manifest_problem->clear();  // a manifest problem from an earlier run must not hide why this list failed\n"
+        "    const auto listed = cdn.Servers(cell, cancel, out);\n"
+        "    // A region offered plain-HTTP caches only (China) can list caches whose bytes never arrive; the worldwide\n"
+        "    // list follows them, so an install there still moves instead of stopping at zero. The region's own order\n"
+        "    // stays first, and the fastest race still decides which server serves a download.\n"
+        "    const bool plain_only = listed == CdnError::kNone &&\n"
+        "        std::none_of(out->begin(), out->end(), [](const ContentServer& server) { return server.https; });\n"
+        "    if (cell != 0 && plain_only && !cancel.load(std::memory_order_acquire)) {\n"
+        "      std::vector<ContentServer> worldwide;\n"
+        "      if (cdn.Servers(0, cancel, &worldwide) == CdnError::kNone)\n"
+        "        for (auto& server : worldwide)\n"
+        "          if (std::none_of(out->begin(), out->end(),\n"
+        "                           [&server](const ContentServer& kept) { return kept.vhost == server.vhost; }))\n"
+        "            out->push_back(std::move(server));\n"
+        "    }\n"
+        "    return listed;\n"
+        "  };\n",
+    ),
+    # --- optional second attempt: keep plain-HTTP caches listed after the HTTPS ones --------------
+    (
+        FIX_PLAIN,
+        "src/steam/backend/cdn_client.cpp",
+        "usable.push_back(std::move(server));",
+        1,
+        "  // Plain HTTP only when the directory offers nothing better.\n"
+        "  if (usable.empty()) usable = std::move(plain);\n"
+        "  if (usable.empty()) {\n"
+        '    last_failure_ = "servers=" + std::to_string(listed) + " usable=0";\n'
+        "    return CdnError::kProtocol;\n"
+        "  }\n"
+        "  std::stable_sort(usable.begin(), usable.end(),\n"
+        "                   [](const ContentServer& left, const ContentServer& right) { return left.load < right.load; });\n",
+        "  // Plain HTTP is never preferred, but a region that lists its own caches as plain-HTTP only (China\n"
+        "  // does) keeps them here instead of losing them the moment one HTTPS server is listed too: they\n"
+        "  // follow the HTTPS caches in load order, so the race over the servers still decides.\n"
+        "  if (usable.empty()) usable = std::move(plain);\n"
+        "  if (usable.empty()) {\n"
+        '    last_failure_ = "servers=" + std::to_string(listed) + " usable=0";\n'
+        "    return CdnError::kProtocol;\n"
+        "  }\n"
+        "  std::stable_sort(usable.begin(), usable.end(),\n"
+        "                   [](const ContentServer& left, const ContentServer& right) { return left.load < right.load; });\n"
+        "  std::stable_sort(plain.begin(), plain.end(),\n"
+        "                   [](const ContentServer& left, const ContentServer& right) { return left.load < right.load; });\n"
+        "  for (auto& server : plain)\n"
+        "    if (std::none_of(usable.begin(), usable.end(),\n"
+        "                     [&server](const ContentServer& kept) { return kept.vhost == server.vhost; }))\n"
+        "      usable.push_back(std::move(server));\n",
+    ),
+    (
+        FIX_PLAIN,
+        "tests/cdn_client_test.cpp",
+        "assert(servers.size() == 3);",
+        1,
+        "  // The plain-HTTP server is left out while HTTPS servers are listed, even with the lowest load.\n"
+        "  assert(servers.size() == 2);\n"
+        "  assert(servers[0].host == \"a.example.invalid\" && servers[0].vhost == \"a.example.invalid\" && servers[0].https);\n"
+        "  assert(servers[1].vhost == \"vb.example.invalid\" && servers[1].https);\n",
+        "  // HTTPS caches come first whatever the load; a plain-HTTP server stays listed after them, because a\n"
+        "  // region that lists only plain-HTTP caches (China) would otherwise keep none once one HTTPS one is up.\n"
+        "  assert(servers.size() == 3);\n"
+        "  assert(servers[0].host == \"a.example.invalid\" && servers[0].vhost == \"a.example.invalid\" && servers[0].https);\n"
+        "  assert(servers[1].vhost == \"vb.example.invalid\" && servers[1].https);\n"
+        "  assert(servers[2].host == \"c.example.invalid\" && !servers[2].https);\n",
+    ),
+    (
+        FIX,
+        'src/steam/backend/cm_messages.h',
+        'EncodeCdnAuthTokenRequest',
+        1,
+        'bool DecodeManifestRequestCodeResponse(const std::vector<std::uint8_t>& body, std::uint64_t* code);\n'
+        '',
+        'bool DecodeManifestRequestCodeResponse(const std::vector<std::uint8_t>& body, std::uint64_t* code);\n'
+        '\n'
+        '// ContentServerDirectory.GetCDNAuthToken#1: the token a content server in China wants on every\n'
+        '// manifest and chunk request it serves (the caches it lists for that region answer 403 without it).\n'
+        '// `expiration` is the unix time Steam stops accepting it.\n'
+        'std::vector<std::uint8_t> EncodeCdnAuthTokenRequest(std::uint32_t depot_id, std::string_view host_name,\n'
+        '                                                    std::uint32_t app_id);\n'
+        'bool DecodeCdnAuthTokenResponse(const std::vector<std::uint8_t>& body, std::string* token,\n'
+        '                                std::uint32_t* expiration);\n'
+        '',
+    ),
+    (
+        FIX,
+        'src/steam/backend/cm_messages.cpp',
+        'DecodeCdnAuthTokenResponse(const std::vector<std::uint8_t>& body, std::string* token',
+        1,
+        'std::vector<std::uint8_t> EncodeFreeLicenseRequest(const std::vector<std::uint32_t>& app_ids) {\n'
+        '',
+        'std::vector<std::uint8_t> EncodeCdnAuthTokenRequest(std::uint32_t depot_id, std::string_view host_name,\n'
+        '                                                    std::uint32_t app_id) {\n'
+        '  proto::Writer body;\n'
+        '  body.AddVarint(1, depot_id);\n'
+        '  body.AddString(2, std::string(host_name));\n'
+        '  body.AddVarint(3, app_id);\n'
+        '  return body.bytes();\n'
+        '}\n'
+        '\n'
+        'bool DecodeCdnAuthTokenResponse(const std::vector<std::uint8_t>& body, std::string* token,\n'
+        '                                std::uint32_t* expiration) {\n'
+        '  proto::Reader reader(body, kLimits);\n'
+        '  proto::Field field;\n'
+        '  std::string value;\n'
+        '  std::uint32_t expires = 0;\n'
+        '  bool have_token = false;\n'
+        '  while (reader.Next(&field)) {\n'
+        '    if (field.number == 1) {\n'
+        '      if (!IsBytes(field) || field.size > 4096) return false;\n'
+        '      value.assign(reinterpret_cast<const char*>(field.data), field.size);\n'
+        '      have_token = true;\n'
+        '    } else if (field.number == 2) {\n'
+        '      if (!IsVarint(field)) return false;\n'
+        '      expires = static_cast<std::uint32_t>(field.value);\n'
+        '    }\n'
+        '  }\n'
+        '  // A reply without a token is a refusal: the caller treats an empty token as "Steam gave me none".\n'
+        '  if (!reader.ok() || !have_token) return false;\n'
+        '  *token = std::move(value);\n'
+        '  *expiration = expires;\n'
+        '  return true;\n'
+        '}\n'
+        '\n'
+        'std::vector<std::uint8_t> EncodeFreeLicenseRequest(const std::vector<std::uint32_t>& app_ids) {\n'
+        '',
+    ),
+    (
+        FIX,
+        'src/steam/backend/cm_client.h',
+        'struct CdnAuthToken {',
+        1,
+        'struct TokenRenewal {\n'
+        '  CmError error = CmError::kProtocol;\n'
+        '  std::string access_token;\n'
+        '  std::optional<std::string> refresh_token;  // present only when Steam rotated it\n'
+        '  bool ok() const { return error == CmError::kNone; }\n'
+        '};\n'
+        '',
+        'struct TokenRenewal {\n'
+        '  CmError error = CmError::kProtocol;\n'
+        '  std::string access_token;\n'
+        '  std::optional<std::string> refresh_token;  // present only when Steam rotated it\n'
+        '  bool ok() const { return error == CmError::kNone; }\n'
+        '};\n'
+        '\n'
+        "// A content server's token for one depot (ContentServerDirectory.GetCDNAuthToken#1). The caches Steam\n"
+        '// lists in China refuse a manifest or chunk request that does not carry one.\n'
+        'struct CdnAuthToken {\n'
+        '  CmError error = CmError::kProtocol;\n'
+        '  std::string token;\n'
+        '  std::uint32_t expires_unix = 0;\n'
+        '  bool ok() const { return error == CmError::kNone && !token.empty(); }\n'
+        '};\n'
+        '',
+    ),
+    (
+        FIX,
+        'src/steam/backend/cm_client.h',
+        'CdnAuthToken FetchCdnAuthToken(',
+        1,
+        '  TokenRenewal RenewAccessToken(const StoredSession& session, const std::atomic<bool>& cancel);\n'
+        '',
+        '  TokenRenewal RenewAccessToken(const StoredSession& session, const std::atomic<bool>& cancel);\n'
+        '\n'
+        '  // The token a content cache in China wants on its manifest and chunk requests, for one depot on one\n'
+        '  // host. One CM call: the caller keeps it (a token is per host and outlives a single request).\n'
+        '  CdnAuthToken FetchCdnAuthToken(const StoredSession& session, std::uint32_t app_id, std::uint32_t depot_id,\n'
+        '                                 const std::string& host, const std::atomic<bool>& cancel);\n'
+        '',
+    ),
+    (
+        FIX,
+        'src/steam/backend/cm_client.cpp',
+        'CmClient::FetchCdnAuthToken',
+        1,
+        'DepotAccessResult CmClient::FetchDepotAccess(const StoredSession& stored, std::uint32_t app_id,\n'
+        '',
+        'CdnAuthToken CmClient::FetchCdnAuthToken(const StoredSession& stored, std::uint32_t app_id,\n'
+        '                                         std::uint32_t depot_id, const std::string& host,\n'
+        '                                         const std::atomic<bool>& cancel) {\n'
+        '  CdnAuthToken result;\n'
+        '  if (app_id == 0 || depot_id == 0 || host.empty()) return result;  // kProtocol\n'
+        '  const auto deadline = Clock::now() + std::chrono::milliseconds(hooks_.deadline_ms);\n'
+        '  Lease lease;\n'
+        '  result.error = Acquire(stored, cancel, deadline, &lease);\n'
+        '  auto& session = lease.session;\n'
+        '  if (result.error == CmError::kNone) {\n'
+        '    std::vector<std::uint8_t> reply;\n'
+        '    result.error = session->ServiceMethod("ContentServerDirectory.GetCDNAuthToken#1",\n'
+        '                                          cm::EncodeCdnAuthTokenRequest(depot_id, host, app_id), &reply);\n'
+        '    // A refused method call is not a refused logon; keep kRejected for the latter.\n'
+        '    if (result.error == CmError::kRejected) result.error = CmError::kProtocol;\n'
+        '    if (result.error == CmError::kNone &&\n'
+        '        (!cm::DecodeCdnAuthTokenResponse(reply, &result.token, &result.expires_unix) || result.token.empty()))\n'
+        '      result.error = CmError::kProtocol;\n'
+        '  }\n'
+        '  Release(&lease, result.error);\n'
+        '  return result;\n'
+        '}\n'
+        '\n'
+        'DepotAccessResult CmClient::FetchDepotAccess(const StoredSession& stored, std::uint32_t app_id,\n'
+        '',
+    ),
+    (
+        FIX,
+        'src/steam/backend/cdn_client.h',
+        'void SetAuthTokenSource(',
+        1,
+        '  CdnError Chunk(const ContentServer& server, std::uint32_t depot_id, const std::string& sha_hex,\n'
+        '                 std::size_t max_bytes, const std::atomic<bool>& cancel, std::vector<std::uint8_t>* out);\n'
+        '',
+        '  CdnError Chunk(const ContentServer& server, std::uint32_t depot_id, const std::string& sha_hex,\n'
+        '                 std::size_t max_bytes, const std::atomic<bool>& cancel, std::vector<std::uint8_t>* out);\n'
+        '\n'
+        '  // Where the token for a host that refuses unauthenticated content requests comes from:\n'
+        '  // (depot ID, host) -> token, empty when Steam hands out none. A cache in China answers 403 to a\n'
+        '  // manifest or chunk request without one; the token then rides in the query string.\n'
+        '  void SetAuthTokenSource(std::function<std::string(std::uint32_t depot_id, const std::string& host)> source) {\n'
+        '    auth_source_ = source;\n'
+        '  }\n'
+        '  std::function<std::string(std::uint32_t depot_id, const std::string& host)> auth_token_source() const {\n'
+        '    return auth_source_;\n'
+        '  }\n'
+        '',
+    ),
+    (
+        FIX,
+        'src/steam/backend/cdn_client.h',
+        'CdnError GetAuthorized(',
+        1,
+        '  CdnError Get(const std::string& url, std::size_t max_bytes, std::uint32_t timeout_ms,\n'
+        '               const std::atomic<bool>& cancel, std::vector<std::uint8_t>* out, bool plain_http = false,\n'
+        '               bool depot_manifest = false);\n'
+        '',
+        '  CdnError Get(const std::string& url, std::size_t max_bytes, std::uint32_t timeout_ms,\n'
+        '               const std::atomic<bool>& cancel, std::vector<std::uint8_t>* out, bool plain_http = false,\n'
+        '               bool depot_manifest = false);\n'
+        '  // Get, and when the host answers 401/403 and a token source is set, the same request again carrying\n'
+        "  // the depot's token for that host.\n"
+        '  CdnError GetAuthorized(std::uint32_t depot_id, const ContentServer& server, const std::string& tail,\n'
+        '                         std::size_t max_bytes, std::uint32_t timeout_ms, const std::atomic<bool>& cancel,\n'
+        '                         std::vector<std::uint8_t>* out, bool depot_manifest);\n'
+        '',
+    ),
+    (
+        FIX,
+        'src/steam/backend/cdn_client.h',
+        'std::function<std::string(std::uint32_t depot_id, const std::string& host)> auth_source_;',
+        1,
+        '  std::string ca_bundle_;\n'
+        '  Perform perform_;\n'
+        '  std::unique_ptr<HttpClient> http_;\n'
+        '  std::string last_failure_;\n'
+        '',
+        '  std::string ca_bundle_;\n'
+        '  Perform perform_;\n'
+        '  std::unique_ptr<HttpClient> http_;\n'
+        '  std::function<std::string(std::uint32_t depot_id, const std::string& host)> auth_source_;\n'
+        '  int last_status_ = 0;  // the status of the last reply, 0 when the request never got one\n'
+        '  std::string last_failure_;\n'
+        '',
+    ),
+    (
+        FIX,
+        'src/steam/backend/cdn_client.cpp',
+        'last_status_ = response.status_code;',
+        1,
+        '    const auto error = FromHttp(response);\n'
+        '    ++stats_.requests;\n'
+        '',
+        '    const auto error = FromHttp(response);\n'
+        '    last_status_ = response.status_code;\n'
+        '    ++stats_.requests;\n'
+        '',
+    ),
+    (
+        FIX,
+        'src/steam/backend/cdn_client.cpp',
+        'CdnError CdnClient::GetAuthorized(',
+        1,
+        'CdnError CdnClient::Servers(std::uint32_t cell_id, const std::atomic<bool>& cancel,\n'
+        '',
+        'CdnError CdnClient::GetAuthorized(std::uint32_t depot_id, const ContentServer& server, const std::string& tail,\n'
+        '                                  std::size_t max_bytes, std::uint32_t timeout_ms,\n'
+        '                                  const std::atomic<bool>& cancel, std::vector<std::uint8_t>* out,\n'
+        '                                  bool depot_manifest) {\n'
+        '  const std::string url = Scheme(server) + server.vhost + tail;\n'
+        '  const auto first = Get(url, max_bytes, timeout_ms, cancel, out, !server.https, depot_manifest);\n'
+        '  if (first != CdnError::kProtocol || !auth_source_) return first;\n'
+        '  if (last_status_ != 401 && last_status_ != 403) return first;\n'
+        '  // A cache in China refuses content it has not been told this account may have. Steam hands out a\n'
+        '  // token per depot and host for exactly that, and it travels in the query string: SteamKit sends it\n'
+        '  // as the whole query, and the "t=" form is tried when that one is refused.\n'
+        '  const auto token = auth_source_(depot_id, server.vhost);\n'
+        '  if (token.empty()) return first;\n'
+        '  const std::string variants[2] = {url + "?" + token, url + "?t=" + token};\n'
+        '  // Get replaces the failure note on every attempt, so what was tried is joined here and added once.\n'
+        '  std::string attempted;\n'
+        '  CdnError error = CdnError::kProtocol;\n'
+        '  for (int attempt = 0; attempt < 2; ++attempt) {\n'
+        '    if (cancel.load(std::memory_order_acquire)) return CdnError::kCanceled;\n'
+        '    error = Get(variants[attempt], max_bytes, timeout_ms, cancel, out, !server.https, depot_manifest);\n'
+        '    if (error == CdnError::kNone) return error;\n'
+        '    attempted += attempt == 0 ? " auth=query" : " auth=t";\n'
+        '    if (last_status_ != 401 && last_status_ != 403) break;\n'
+        '  }\n'
+        '  last_failure_ += attempted;\n'
+        '  return error;\n'
+        '}\n'
+        '\n'
+        'CdnError CdnClient::Servers(std::uint32_t cell_id, const std::atomic<bool>& cancel,\n'
+        '',
+    ),
+    (
+        FIX,
+        'src/steam/backend/cdn_client.cpp',
+        'GetAuthorized(depot_id, server,',
+        1,
+        '  return Get(Scheme(server) + server.vhost + "/depot/" + std::to_string(depot_id) + "/manifest/" +\n'
+        '                 std::to_string(gid) + "/5/" + std::to_string(request_code),\n'
+        '             std::min(max_bytes, kMaxManifestDownloadBytes), kMaxHttpTimeoutMs, cancel, out, !server.https, true);\n'
+        '',
+        '  return GetAuthorized(depot_id, server,\n'
+        '                       "/depot/" + std::to_string(depot_id) + "/manifest/" + std::to_string(gid) + "/5/" +\n'
+        '                           std::to_string(request_code),\n'
+        '                       std::min(max_bytes, kMaxManifestDownloadBytes), kMaxHttpTimeoutMs, cancel, out, true);\n'
+        '',
+    ),
+    (
+        FIX,
+        'src/steam/backend/cdn_client.cpp',
+        'GetAuthorized(depot_id, server, "/depot/" + std::to_string(depot_id) + "/chunk/" + sha_hex',
+        1,
+        '  return Get(Scheme(server) + server.vhost + "/depot/" + std::to_string(depot_id) + "/chunk/" + sha_hex,\n'
+        "             max_bytes, 30'000, cancel, out, !server.https);\n"
+        '',
+        '  return GetAuthorized(depot_id, server, "/depot/" + std::to_string(depot_id) + "/chunk/" + sha_hex, max_bytes,\n'
+        "                       30'000, cancel, out, false);\n"
+        '',
+    ),
+    (
+        FIX,
+        'src/steam/backend/depot_installer.cpp',
+        'client->SetAuthTokenSource(cdn.auth_token_source());',
+        1,
+        '  const auto ca_bundle = cdn.ca_bundle();\n'
+        '  hooks_.make_fetcher = [ca_bundle] {\n'
+        '    auto client = std::make_shared<CdnClient>(ca_bundle);\n'
+        '',
+        '  const auto ca_bundle = cdn.ca_bundle();\n'
+        "  // A worker's own client shares the run's token source, so a chunk a Chinese cache refuses without a\n"
+        '  // token is sent again with one, exactly as a manifest is.\n'
+        '  hooks_.make_fetcher = [&cdn, ca_bundle] {\n'
+        '    auto client = std::make_shared<CdnClient>(ca_bundle);\n'
+        '    client->SetAuthTokenSource(cdn.auth_token_source());\n'
+        '',
+    ),
+    (
+        FIX,
+        'src/steam/backend/steam_install_runner.cpp',
+        'struct CdnAuthScope {',
+        1,
+        'namespace playden::steam {\n'
+        '\n'
+        'void LogInstallTrace(const InstallLogFn& log, std::uint32_t app, const char* marker) {',
+        'namespace playden::steam {\n'
+        'namespace {\n'
+        '\n'
+        '// Clears the CDN token source a run installs, however that run ends (every early return included).\n'
+        'struct CdnAuthScope {\n'
+        '  CdnClient& cdn;\n'
+        '  ~CdnAuthScope() { cdn.SetAuthTokenSource({}); }\n'
+        '};\n'
+        '\n'
+        '}  // namespace\n'
+        '\n'
+        'void LogInstallTrace(const InstallLogFn& log, std::uint32_t app, const char* marker) {',
+    ),
+    (
+        FIX,
+        'src/steam/backend/steam_install_runner.cpp',
+        'cdn_.SetAuthTokenSource(',
+        1,
+        '  Result result;\n'
+        '  current_app_.store(id);\n'
+        '  server_name_.clear();\n'
+        '  installer_.SetTuning(tuning_ ? tuning_() : DownloadTuning{});\n'
+        '',
+        '  Result result;\n'
+        '  current_app_.store(id);\n'
+        '  server_name_.clear();\n'
+        '  // The content caches Steam lists in China refuse manifest and chunk requests that carry no token for\n'
+        '  // their host. Ask Steam once per depot and host, through the CM session this run already uses, and\n'
+        '  // keep the answers for the rest of the run.\n'
+        '  std::mutex auth_mutex;\n'
+        '  std::map<std::pair<std::uint32_t, std::string>, std::string> auth_tokens;\n'
+        '  const auto auth_log = log_;\n'
+        '  cdn_.SetAuthTokenSource([this, &session, &cancel, &auth_mutex, &auth_tokens,\n'
+        '                           auth_log](std::uint32_t depot_id, const std::string& host) -> std::string {\n'
+        '    std::lock_guard<std::mutex> lock(auth_mutex);\n'
+        '    const auto key = std::make_pair(depot_id, host);\n'
+        '    const auto known = auth_tokens.find(key);\n'
+        '    if (known != auth_tokens.end()) return known->second;\n'
+        '    const auto fetched = cm_.FetchCdnAuthToken(session, current_app_.load(), depot_id, host, cancel);\n'
+        '    if (auth_log)\n'
+        '      auth_log(current_app_.load(), "cdn_auth", fetched.ok() ? "ok" : CmErrorName(fetched.error),\n'
+        '               (host + " depot=" + std::to_string(depot_id)).c_str());\n'
+        '    return auth_tokens.emplace(key, fetched.token).first->second;\n'
+        '  });\n'
+        '  CdnAuthScope auth_scope{cdn_};\n'
+        '  installer_.SetTuning(tuning_ ? tuning_() : DownloadTuning{});\n'
+        '',
+    ),
+]
+
+
+def read(path):
+    with open(path, encoding="utf-8", newline="") as handle:
+        return handle.read()
+
+
+def write(path, text):
+    with open(path, "w", encoding="utf-8", newline="") as handle:
+        handle.write(text)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--allow-plain-http", action="store_true",
+                        help="also keep plain-HTTP content servers listed after the HTTPS ones")
+    parser.add_argument("--revert", action="store_true", help="undo the fix")
+    parser.add_argument("--repo", default=".", help="repository root (default: the current directory)")
+    args = parser.parse_args()
+
+    levels = {FIX, FIX_PLAIN} if args.allow_plain_http else {FIX}
+    root = pathlib.Path(args.repo)
+    if not (root / "src/steam/backend/cm_client.cpp").is_file():
+        print("error: %s is not a Playden checkout (src/steam/backend/cm_client.cpp is missing)"
+              % root.resolve(), file=sys.stderr)
+        return 2
+    missing = sorted({name for level, name, _marker, _count, _old, _new in EDITS
+                      if level in levels and not (root / name).is_file()})
+    if missing:
+        print("error: %s is missing the file(s) this patch edits:\n  %s"
+              % (root.resolve(), "\n  ".join(missing)), file=sys.stderr)
+        return 2
+
+    # Plan every edit before writing anything, so a mismatch leaves the tree as it was.
+    planned = {}
+    problems = []
+    applied = 0
+    # Edits are undone newest first: one edit's text can sit inside another's, so only that order
+    # restores the original sources exactly.
+    for level, name, marker, count, old, new in (reversed(EDITS) if args.revert else EDITS):
+        if level not in levels:
+            continue
+        path = root / name
+        text = planned.get(path)
+        if text is None:
+            text = read(path)
+        # The marker only the patched sources carry, since an edit's old text can be a prefix of its new
+        # text (a declaration that gains a comment and a function after it, say).
+        patched = marker in text
+        if patched != args.revert:
+            print("skip  %s: already %s" % (name, "patched" if patched else "reverted"))
+            continue
+        source, target = (new, old) if args.revert else (old, new)
+        found = text.count(source)
+        if found != count:
+            problems.append("%s: found %d of the %d expected place(s):\n%s"
+                            % (name, found, count, source))
+            continue
+        planned[path] = text.replace(source, target)
+        applied += 1
+
+    if problems:
+        print("error: the sources do not match this patch -- nothing was written:", file=sys.stderr)
+        for problem in problems:
+            print("\n--- " + problem, file=sys.stderr)
+        return 1
+
+    for path, text in planned.items():
+        write(path, text)
+        print("write %s" % path.relative_to(root))
+
+    if not applied:
+        print("nothing to do: the sources are already in the state this patch asks for")
+        return 0
+    print("%s %d edit(s) in %d file(s)" % ("reverted" if args.revert else "applied", applied, len(planned)))
+    if not args.revert:
+        print("next: scripts/fetch-deps.sh, scripts/build-lapy-helper.sh, scripts/build-homebrew-ps5.sh")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
